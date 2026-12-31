@@ -1,15 +1,19 @@
 // MiniMFA - a tiny standalone TOTP authenticator for Windows.
 // Build (no install needed, uses the .NET Framework compiler that ships with Windows):
 //   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:MiniMFA.exe /r:System.Security.dll MiniMFA.cs
-// Secrets are stored in %APPDATA%\MiniMFA\accounts.dat, encrypted with Windows DPAPI
-// (only your Windows user account on this PC can decrypt them).
+// Accounts are shared by every user of this PC. They are stored in
+// %ProgramData%\MiniMFA\accounts.dat, encrypted with Windows DPAPI (machine scope):
+// any user of this PC can read them, but the file is useless on another PC.
 
 using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace MiniMFA
@@ -86,21 +90,85 @@ namespace MiniMFA
     {
         static readonly byte[] Entropy = Encoding.UTF8.GetBytes("MiniMFA-v1");
 
-        public static string FilePath
-        {
-            get
-            {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MiniMFA");
-                Directory.CreateDirectory(dir);
-                return Path.Combine(dir, "accounts.dat");
-            }
-        }
+        // Not readonly so the self-test can point them at a temporary folder.
+        public static string SharedDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MiniMFA");
+        public static string PersonalDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MiniMFA");
+
+        public static string FilePath { get { return Path.Combine(SharedDir, "accounts.dat"); } }
+
+        // Accounts saved by v1.0, which kept them private to one Windows user.
+        public static string PersonalPath { get { return Path.Combine(PersonalDir, "accounts.dat"); } }
 
         public static List<Account> Load()
         {
+            if (!Directory.Exists(SharedDir)) return new List<Account>();
+            using (Lock()) return Read(FilePath, DataProtectionScope.LocalMachine);
+        }
+
+        // Re-reads the file under a lock before changing it, so users who have
+        // the app open at the same time do not overwrite each other.
+        public static List<Account> Update(Action<List<Account>> change)
+        {
+            EnsureSharedDir();
+            using (Lock())
+            {
+                List<Account> current = Read(FilePath, DataProtectionScope.LocalMachine);
+                change(current);
+                Write(current);
+                return current;
+            }
+        }
+
+        public static List<Account> LoadPersonal()
+        {
+            return Read(PersonalPath, DataProtectionScope.CurrentUser);
+        }
+
+        public static List<Account> ImportPersonal(List<Account> personal)
+        {
+            List<Account> merged = Update(delegate(List<Account> current)
+            {
+                foreach (Account a in personal)
+                    if (!current.Exists(delegate(Account b) { return Same(a, b); })) current.Add(a);
+            });
+            // Keep the old file as a backup, under a name that is not imported again.
+            File.Move(PersonalPath, Path.Combine(PersonalDir, "accounts.imported-" + DateTime.Now.ToString("yyyyMMddHHmmss") + ".dat"));
+            return merged;
+        }
+
+        public static bool Same(Account a, Account b)
+        {
+            return a.Name == b.Name && a.Secret == b.Secret;
+        }
+
+        static void EnsureSharedDir()
+        {
+            if (Directory.Exists(SharedDir)) return;
+            Directory.CreateDirectory(SharedDir);
+            // By default other users could read but not change files created here.
+            DirectorySecurity acl = Directory.GetAccessControl(SharedDir);
+            acl.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.Modify,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            Directory.SetAccessControl(SharedDir, acl);
+        }
+
+        static FileStream Lock()
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { return new FileStream(Path.Combine(SharedDir, "accounts.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException) { if (attempt >= 30) throw; Thread.Sleep(100); }
+            }
+        }
+
+        static List<Account> Read(string path, DataProtectionScope scope)
+        {
             List<Account> list = new List<Account>();
-            if (!File.Exists(FilePath)) return list;
-            byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(FilePath), Entropy, DataProtectionScope.CurrentUser);
+            if (!File.Exists(path)) return list;
+            byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(path), Entropy, scope);
             string text = Encoding.UTF8.GetString(plain);
             foreach (string line in text.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -117,7 +185,7 @@ namespace MiniMFA
             return list;
         }
 
-        public static void Save(List<Account> list)
+        static void Write(List<Account> list)
         {
             StringBuilder sb = new StringBuilder();
             foreach (Account a in list)
@@ -128,11 +196,11 @@ namespace MiniMFA
                   .Append(a.Period).Append('|')
                   .Append(a.Algorithm).Append('\n');
             }
-            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(sb.ToString()), Entropy, DataProtectionScope.CurrentUser);
+            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(sb.ToString()), Entropy, DataProtectionScope.LocalMachine);
             string tmp = FilePath + ".tmp";
             File.WriteAllBytes(tmp, enc);
-            if (File.Exists(FilePath)) File.Delete(FilePath);
-            File.Move(tmp, FilePath);
+            if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null, true);
+            else File.Move(tmp, FilePath);
         }
     }
 
@@ -261,7 +329,8 @@ namespace MiniMFA
     {
         List<Account> accounts;
         ListView list = new ListView();
-        Timer timer = new Timer();
+        System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        DateTime loadedStamp;
         Label status = new Label();
 
         public MainForm()
@@ -304,17 +373,58 @@ namespace MiniMFA
             status.Text = "Double-click an account to copy its code.";
             Controls.Add(status);
 
-            try { accounts = Store.Load(); }
+            try { accounts = Store.Load(); loadedStamp = Stamp(); }
             catch (Exception ex)
             {
                 MessageBox.Show("Could not read saved accounts:\n" + ex.Message, "MiniMFA", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 accounts = new List<Account>();
             }
 
+            OfferImport();
             RebuildList();
             timer.Interval = 500;
-            timer.Tick += delegate { RefreshCodes(); };
+            timer.Tick += delegate { ReloadIfChanged(); RefreshCodes(); };
             timer.Start();
+        }
+
+        static DateTime Stamp()
+        {
+            return File.GetLastWriteTimeUtc(Store.FilePath);
+        }
+
+        // Pick up accounts that another user added or removed.
+        void ReloadIfChanged()
+        {
+            try
+            {
+                if (!File.Exists(Store.FilePath)) return;
+                DateTime stamp = Stamp();
+                if (stamp == loadedStamp) return;
+                accounts = Store.Load();
+                loadedStamp = stamp;
+                RebuildList();
+            }
+            catch { } // busy or unreadable right now: retried on the next tick
+        }
+
+        void OfferImport()
+        {
+            try
+            {
+                if (!File.Exists(Store.PersonalPath)) return;
+                List<Account> personal = Store.LoadPersonal();
+                if (personal.Count == 0) return;
+                if (MessageBox.Show("You have " + personal.Count + " account(s) saved only for your Windows user.\n\n" +
+                    "Share them with ALL users of this PC? Anyone who signs in to this PC will be able to see and copy these codes.\n\n" +
+                    "If you choose No, they stay private and are not shown here. You will be asked again next time.",
+                    "SalusCare MiniMFA", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                accounts = Store.ImportPersonal(personal);
+                loadedStamp = Stamp();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Could not import your existing accounts:\n" + ex.Message, "SalusCare MiniMFA", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         Button MakeButton(string text, int x)
@@ -364,9 +474,8 @@ namespace MiniMFA
             using (AddForm f = new AddForm())
             {
                 if (f.ShowDialog(this) != DialogResult.OK) return;
-                accounts.Add(f.Result);
-                SaveAll();
-                RebuildList();
+                Account added = f.Result;
+                Change(delegate(List<Account> current) { current.Add(added); });
             }
         }
 
@@ -383,16 +492,14 @@ namespace MiniMFA
         {
             if (list.SelectedItems.Count == 0) return;
             Account a = (Account)list.SelectedItems[0].Tag;
-            if (MessageBox.Show(this, "Remove \"" + a.Name + "\"?\n\nMake sure you have another way to sign in to this account.",
+            if (MessageBox.Show(this, "Remove \"" + a.Name + "\" for ALL users of this PC?\n\nMake sure you have another way to sign in to this account.",
                 "Remove account", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-            accounts.Remove(a);
-            SaveAll();
-            RebuildList();
+            Change(delegate(List<Account> current) { current.RemoveAll(delegate(Account b) { return Store.Same(a, b); }); });
         }
 
-        void SaveAll()
+        void Change(Action<List<Account>> change)
         {
-            try { Store.Save(accounts); }
+            try { accounts = Store.Update(change); loadedStamp = Stamp(); RebuildList(); }
             catch (Exception ex) { MessageBox.Show(this, "Could not save:\n" + ex.Message, "MiniMFA", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
     }
@@ -422,7 +529,64 @@ namespace MiniMFA
                 if (got != expected[i]) fails++;
                 Console.WriteLine(times[i] + ": " + got + (got == expected[i] ? " OK" : " FAIL (expected " + expected[i] + ")"));
             }
+            fails += StoreTest();
             return fails;
         }
+
+        // Exercises shared storage in a temporary folder; never touches real accounts.
+        static int StoreTest()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "MiniMFA-test-" + Guid.NewGuid().ToString("N"));
+            Store.SharedDir = Path.Combine(root, "shared");
+            Store.PersonalDir = Path.Combine(root, "personal");
+            int fails = 0;
+            try
+            {
+                Account a = new Account(); a.Name = "A|1"; a.Secret = "JBSWY3DPEHPK3PXP";
+                Account b = new Account(); b.Name = "B"; b.Secret = "JBSWY3DPEHPK3PXP"; b.Digits = 8;
+                fails += Check("empty at first", Store.Load().Count == 0);
+                Store.Update(delegate(List<Account> l) { l.Add(a); });
+
+                Directory.CreateDirectory(Store.PersonalDir);
+                string line = "B|JBSWY3DPEHPK3PXP|8|30|SHA1\nA%7C1|JBSWY3DPEHPK3PXP|6|30|SHA1\n";
+                File.WriteAllBytes(Store.PersonalPath, ProtectedData.Protect(Encoding.UTF8.GetBytes(line), Encoding.UTF8.GetBytes("MiniMFA-v1"), DataProtectionScope.CurrentUser));
+                Store.ImportPersonal(Store.LoadPersonal());
+                List<Account> got = Store.Load();
+                fails += Check("v1.0 import without duplicates", got.Count == 2 && Store.Same(got[0], a) && Store.Same(got[1], b) && got[1].Digits == 8);
+                fails += Check("old file kept as backup", !File.Exists(Store.PersonalPath) && Directory.GetFiles(Store.PersonalDir).Length == 1);
+
+                bool usersCanModify = false;
+                SecurityIdentifier users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+                foreach (FileSystemAccessRule r in File.GetAccessControl(Store.FilePath).GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                    if (r.IdentityReference.Equals(users) && r.AccessControlType == AccessControlType.Allow && (r.FileSystemRights & FileSystemRights.Modify) == FileSystemRights.Modify) usersCanModify = true;
+                fails += Check("all users can read and change the file", usersCanModify);
+
+                Thread[] threads = new Thread[4];
+                for (int t = 0; t < threads.Length; t++)
+                {
+                    int id = t;
+                    threads[t] = new Thread(delegate()
+                    {
+                        for (int i = 0; i < 5; i++)
+                        {
+                            Account n = new Account(); n.Name = id + "-" + i; n.Secret = "JBSWY3DPEHPK3PXP";
+                            Store.Update(delegate(List<Account> l) { l.Add(n); });
+                        }
+                    });
+                    threads[t].Start();
+                }
+                foreach (Thread t in threads) t.Join();
+                fails += Check("simultaneous changes all kept", Store.Load().Count == 22);
+            }
+            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+            return fails;
+        }
+
+        static int Check(string name, bool ok)
+        {
+            Console.WriteLine(name + (ok ? ": OK" : ": FAIL"));
+            return ok ? 0 : 1;
+        }
+
     }
 }
