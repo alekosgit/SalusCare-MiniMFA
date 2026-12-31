@@ -22,7 +22,7 @@ Grab `MiniMFA.exe` from the [latest release](../../releases/latest) and run it. 
 
 The file is encrypted with Windows DPAPI (machine scope), so it cannot be moved to another PC. Keep the website's backup/recovery codes somewhere safe.
 
-**Upgrading from v1.0.0:** that version kept accounts private to each Windows user. On first start, the app asks whether to share them with everyone. If you choose Yes, the old private file is kept as a backup in `%APPDATA%\MiniMFA`.
+**Upgrading from an older version:** accounts saved by v1.0.0 are not carried over. Add them again once, from any user, and everyone on the PC will see them. Replace all old copies of the .exe.
 
 ## Build from source
 
